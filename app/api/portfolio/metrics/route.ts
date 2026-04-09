@@ -5,13 +5,16 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 
 export interface RiskMetrics {
-  totalReturn: number        // %
+  totalReturn: number
   sharpeRatio: number | null
-  maxDrawdown: number        // % (negative)
-  volatility: number         // annualized %
-  bestDay: number            // %
-  worstDay: number           // %
-  winRate: number | null     // % of closed symbols that are profitable
+  sortinoRatio: number | null
+  calmarRatio: number | null
+  profitFactor: number | null
+  maxDrawdown: number
+  volatility: number
+  bestDay: number
+  worstDay: number
+  winRate: number | null
   totalTrades: number
   snapshotCount: number
 }
@@ -39,11 +42,13 @@ export async function GET() {
 
   const startingBalance = Number(user.account.startingBalance)
 
-  // Need at least 2 snapshots for meaningful metrics
   if (snapshots.length < 2) {
     return NextResponse.json({
       totalReturn: 0,
       sharpeRatio: null,
+      sortinoRatio: null,
+      calmarRatio: null,
+      profitFactor: null,
       maxDrawdown: 0,
       volatility: 0,
       bestDay: 0,
@@ -56,7 +61,6 @@ export async function GET() {
 
   const values = snapshots.map(s => Number(s.totalValue))
 
-  // Daily returns
   const dailyReturns: number[] = []
   for (let i = 1; i < values.length; i++) {
     if (values[i - 1] > 0) {
@@ -64,18 +68,32 @@ export async function GET() {
     }
   }
 
-  // Total return
   const totalReturn = ((values[values.length - 1] - startingBalance) / startingBalance) * 100
 
-  // Sharpe ratio (annualised, risk-free rate 5% / 252)
+  const riskFreeDaily = 0.05 / 252
+
+  // Sharpe ratio
   let sharpeRatio: number | null = null
   if (dailyReturns.length >= 5) {
-    const mean = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
+    const mean     = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
     const variance = dailyReturns.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / dailyReturns.length
-    const stdDev = Math.sqrt(variance)
-    const riskFreeDaily = 0.05 / 252
+    const stdDev   = Math.sqrt(variance)
     if (stdDev > 0) {
       sharpeRatio = Math.round(((mean - riskFreeDaily) / stdDev) * Math.sqrt(252) * 100) / 100
+    }
+  }
+
+  // Sortino ratio (downside deviation only)
+  let sortinoRatio: number | null = null
+  if (dailyReturns.length >= 5) {
+    const mean = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
+    const downsideVariance = dailyReturns.reduce((a, r) => {
+      const diff = Math.min(r - riskFreeDaily, 0)
+      return a + diff * diff
+    }, 0) / dailyReturns.length
+    const downsideDeviation = Math.sqrt(downsideVariance)
+    if (downsideDeviation > 0) {
+      sortinoRatio = Math.round(((mean - riskFreeDaily) / downsideDeviation) * Math.sqrt(252) * 100) / 100
     }
   }
 
@@ -88,19 +106,28 @@ export async function GET() {
     if (drawdown < maxDrawdown) maxDrawdown = drawdown
   }
 
-  // Volatility (annualised std dev of daily returns)
+  // Calmar ratio
+  let calmarRatio: number | null = null
+  if (maxDrawdown < 0 && snapshots.length >= 2) {
+    const days = (snapshots[snapshots.length - 1].createdAt.getTime() - snapshots[0].createdAt.getTime()) / (1000 * 60 * 60 * 24)
+    if (days > 0) {
+      const annualisedReturn = (totalReturn / 100) / (days / 365)
+      calmarRatio = Math.round((annualisedReturn / Math.abs(maxDrawdown)) * 100) / 100
+    }
+  }
+
+  // Volatility
   let volatility = 0
   if (dailyReturns.length >= 2) {
-    const mean = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
+    const mean     = dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
     const variance = dailyReturns.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / dailyReturns.length
     volatility = Math.sqrt(variance) * Math.sqrt(252) * 100
   }
 
-  // Best / worst day
-  const bestDay = dailyReturns.length > 0 ? Math.max(...dailyReturns) * 100 : 0
+  const bestDay  = dailyReturns.length > 0 ? Math.max(...dailyReturns) * 100 : 0
   const worstDay = dailyReturns.length > 0 ? Math.min(...dailyReturns) * 100 : 0
 
-  // Win rate: % of closed symbols (realizedPnl != 0) with realizedPnl > 0
+  // Win rate
   let winRate: number | null = null
   const closedPositions = holdings.filter(h => Number(h.realizedPnl) !== 0)
   if (closedPositions.length > 0) {
@@ -108,15 +135,28 @@ export async function GET() {
     winRate = Math.round((winners / closedPositions.length) * 100)
   }
 
+  // Profit factor
+  let profitFactor: number | null = null
+  if (closedPositions.length > 0) {
+    const grossWins   = closedPositions.filter(h => Number(h.realizedPnl) > 0).reduce((s, h) => s + Number(h.realizedPnl), 0)
+    const grossLosses = closedPositions.filter(h => Number(h.realizedPnl) < 0).reduce((s, h) => s + Math.abs(Number(h.realizedPnl)), 0)
+    if (grossLosses > 0) {
+      profitFactor = Math.round((grossWins / grossLosses) * 100) / 100
+    }
+  }
+
   return NextResponse.json({
-    totalReturn: Math.round(totalReturn * 100) / 100,
+    totalReturn:  Math.round(totalReturn * 100) / 100,
     sharpeRatio,
-    maxDrawdown: Math.round(maxDrawdown * 10000) / 100,
-    volatility: Math.round(volatility * 100) / 100,
-    bestDay: Math.round(bestDay * 100) / 100,
-    worstDay: Math.round(worstDay * 100) / 100,
+    sortinoRatio,
+    calmarRatio,
+    profitFactor,
+    maxDrawdown:  Math.round(maxDrawdown * 10000) / 100,
+    volatility:   Math.round(volatility * 100) / 100,
+    bestDay:      Math.round(bestDay * 100) / 100,
+    worstDay:     Math.round(worstDay * 100) / 100,
     winRate,
-    totalTrades: tradeCount,
+    totalTrades:  tradeCount,
     snapshotCount: snapshots.length,
   } satisfies RiskMetrics)
 }
